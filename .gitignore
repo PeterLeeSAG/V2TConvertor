@@ -480,5 +480,8 @@ $RECYCLE.BIN/
 # Windows shortcuts
 *.lnk
 
+# Qwen3-ASR task progress files
+*.qwen3-asr.json
+
 # Vim temporary swap files
 *.swp

@@ -73,10 +73,22 @@ Use an Ollama endpoint other than `http://localhost:11434`:
 dotnet run --project .\Qwen3AsrOllama.csproj -- .\voice.wav --endpoint http://localhost:11434
 ```
 
+Control retries and retry delay:
+
+```powershell
+dotnet run --project .\Qwen3AsrOllama.csproj -- .\long-recording.m4a --retries 5 --retry-delay 3
+```
+
+Discard saved task progress and start the source again:
+
+```powershell
+dotnet run --project .\Qwen3AsrOllama.csproj -- .\long-recording.m4a --reset
+```
+
 ## Command-Line Syntax
 
 ```text
-qwen3-asr <file-or-directory> [--model <name>] [--endpoint <url>]
+qwen3-asr <file-or-directory> [--model <name>] [--endpoint <url>] [--retries <n>] [--retry-delay <seconds>] [--reset]
 ```
 
 Options:
@@ -85,8 +97,39 @@ Options:
 | --- | --- | --- |
 | `--model` | `frozenlab/qwen3-asr:1.7b` | Ollama ASR model name |
 | `--endpoint` | `http://localhost:11434` | Ollama server URL |
+| `--retries` | `3` | Attempts for each chunk |
+| `--retry-delay` | `2` | Initial retry delay in seconds; later retries use exponential backoff |
+| `--reset` | disabled | Discards saved progress and processes all chunks again |
 
 Directory discovery is non-recursive and processes supported files in alphabetical order. Each source file receives an SRT file with the same base name.
+
+### Resume behavior
+
+- A task state is saved after every chunk attempt.
+- Completed chunks are skipped on the next run.
+- Failed chunks remain pending or failed and are retried on the next run.
+- Repeat-limit and timeout failures can be split at a quiet midpoint.
+- If the source folder denies writes, SRT and task state are saved under:
+  - `%LOCALAPPDATA%\V2TConvertor\output\<task-id>\`
+  - `%LOCALAPPDATA%\V2TConvertor\tasks\<task-id>\`
+
+### Play audio with subtitles
+
+Put the audio and generated SRT next to each other with the same base name, for example `lesson1.m4a` and `lesson1.srt`.
+
+With VLC:
+
+```powershell
+& "$env:ProgramFiles\VideoLAN\VLC\vlc.exe" --sub-file 'C:\Users\PETERLEE\Documents\Audio Recording\Unisoft course\lesson1.srt' 'C:\Users\PETERLEE\Documents\Audio Recording\Unisoft course\lesson1.m4a'
+```
+
+Or open the M4A in VLC, then use **Subtitle > Add Subtitle File** and select the SRT file.
+
+FFplay also supports an external subtitle file:
+
+```powershell
+& 'C:\Users\PETERLEE\AppData\Local\Microsoft\WinGet\Links\ffplay.exe' -vf "subtitles='C:\Users\PETERLEE\Documents\Audio Recording\Unisoft course\lesson1.srt'" 'C:\Users\PETERLEE\Documents\Audio Recording\Unisoft course\lesson1.m4a'
+```
 
 ## How It Works
 
@@ -96,6 +139,8 @@ Directory discovery is non-recursive and processes supported files in alphabetic
 4. Each chunk becomes an in-memory WAV and is Base64-encoded.
 5. Ollama `/api/chat` receives the image-style audio payload.
 6. `<asr_text>` responses are converted to SRT segments.
+7. Completed chunk text and task progress are saved next to the source file as `<source>.qwen3-asr.json`.
+8. Rerunning the same command skips completed chunks, retries failed chunks, and replaces them as needed with smaller adaptive chunks.
 
 ## Tests
 
