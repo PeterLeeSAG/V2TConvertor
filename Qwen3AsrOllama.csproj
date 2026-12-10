@@ -9,6 +9,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Qwen3AsrOllama.Tests" />
     <Compile Remove="tests/**/*.cs" />
   </ItemGroup>
 </Project>
