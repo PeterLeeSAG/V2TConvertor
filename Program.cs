@@ -12,7 +12,7 @@ internal static class Program
 {
     private const int SampleRate = 16_000;
     private const int BytesPerSample = 2;
-    private const int MaxChunkMs = 55_000;
+    private const int MaxChunkMs = 45_000;
     private const int MinChunkMs = 15_000;
     private const int WindowMs = 50;
     private const int StateVersion = 1;
@@ -22,7 +22,7 @@ internal static class Program
     private static readonly string[] SupportedExtensions =
         { ".m4a", ".mp3", ".wav", ".mp4", ".ogg", ".flac", ".aac", ".wma" };
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(3) };
     private static int _lastProgressLen;
 
     private static async Task<int> Main(string[] args)
@@ -590,6 +590,11 @@ internal static class Program
             if (chunkPcm.Length == 0)
                 throw new InvalidDataException($"Chunk {chunk.Id} has no PCM data.");
 
+            Console.WriteLine();
+            Console.WriteLine(
+                $"  Processing chunk {chunk.Id} " +
+                $"({FormatHms(TimeSpan.FromMilliseconds(chunk.StartMs))}-{FormatHms(TimeSpan.FromMilliseconds(chunk.EndMs))})");
+
             string wavBase64 = EncodeToWavBase64(chunkPcm);
             string text = await TranscribeChunkWithRetryAsync(
                 http,
@@ -692,6 +697,10 @@ internal static class Program
                 lastError = ex;
                 onAttempt?.Invoke(attempt, ex);
 
+                if (IsRepeatLimitFailure(ex) ||
+                    ex is TaskCanceledException or TimeoutException)
+                    break;
+
                 if (attempt >= maxAttempts || !IsRetryable(ex))
                     break;
 
@@ -729,6 +738,13 @@ internal static class Program
         }
 
         return ex is IOException;
+    }
+
+    private static bool IsRepeatLimitFailure(Exception ex)
+    {
+        string message = ex.Message.ToLowerInvariant();
+        return message.Contains("repeat limit", StringComparison.Ordinal) ||
+               message.Contains("prediction aborted", StringComparison.Ordinal);
     }
 
     private static bool CanAdaptivelySplit(Exception ex)
@@ -1078,6 +1094,13 @@ internal static class Program
         {
             model,
             stream = false,
+            options = new
+            {
+                temperature = 0.0,
+                num_predict = 4096,
+                repeat_penalty = 1.05,
+                repeat_last_n = 64
+            },
             messages = new object[]
             {
                 new { role = "user", content = "", images = new[] { wavBase64 } }

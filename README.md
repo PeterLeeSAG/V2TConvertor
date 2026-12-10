@@ -108,7 +108,7 @@ Directory discovery is non-recursive and processes supported files in alphabetic
 - A task state is saved after every chunk attempt.
 - Completed chunks are skipped on the next run.
 - Failed chunks remain pending or failed and are retried on the next run.
-- Repeat-limit and timeout failures can be split at a quiet midpoint.
+- Repeat-limit and timeout failures stop retrying and are split immediately at a quiet midpoint.
 - If the source folder denies writes, SRT and task state are saved under:
   - `%LOCALAPPDATA%\V2TConvertor\output\<task-id>\`
   - `%LOCALAPPDATA%\V2TConvertor\tasks\<task-id>\`
@@ -134,8 +134,8 @@ FFplay also supports an external subtitle file:
 ## How It Works
 
 1. FFmpeg decodes the input to mono, 16 kHz, signed 16-bit PCM.
-2. PCM is split into chunks of up to 55 seconds.
-3. The 15-second to 55-second range is scanned for the quietest 50 ms window.
+2. PCM is split into chunks of up to 45 seconds.
+3. The 15-second to 45-second range is scanned for the quietest 50 ms window.
 4. Each chunk becomes an in-memory WAV and is Base64-encoded.
 5. Ollama `/api/chat` receives the image-style audio payload.
 6. `<asr_text>` responses are converted to SRT segments.

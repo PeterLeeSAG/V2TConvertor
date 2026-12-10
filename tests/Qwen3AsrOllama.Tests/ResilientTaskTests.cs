@@ -101,6 +101,42 @@ public sealed class ResilientTaskTests
     }
 
     [Fact]
+    public async Task RepeatLimitStopsBeforeUsingRemainingAttempts()
+    {
+        var handler = new RepeatLimitHttpMessageHandler();
+        using var http = new HttpClient(handler);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Program.TranscribeChunkWithRetryAsync(
+                http,
+                "http://localhost:11434",
+                "frozenlab/qwen3-asr:1.7b",
+                "abc",
+                maxAttempts: 3,
+                TimeSpan.Zero));
+
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task TimeoutStopsBeforeUsingRemainingAttempts()
+    {
+        var handler = new TimeoutHttpMessageHandler();
+        using var http = new HttpClient(handler);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Program.TranscribeChunkWithRetryAsync(
+                http,
+                "http://localhost:11434",
+                "frozenlab/qwen3-asr:1.7b",
+                "abc",
+                maxAttempts: 3,
+                TimeSpan.Zero));
+
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
     public void SavedTaskStateSkipsCompletedChunksAndKeepsPartialText()
     {
         string statePath = Path.Combine(
@@ -159,6 +195,38 @@ public sealed class ResilientTaskTests
         {
             if (File.Exists(statePath)) File.Delete(statePath);
             if (File.Exists(srtPath)) File.Delete(srtPath);
+        }
+    }
+
+    private sealed class RepeatLimitHttpMessageHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent(
+                    "{\"error\":\"prediction aborted, token repeat limit reached\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        }
+    }
+
+    private sealed class TimeoutHttpMessageHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            throw new TaskCanceledException("The request was canceled because the HTTP timeout elapsed.");
         }
     }
 
