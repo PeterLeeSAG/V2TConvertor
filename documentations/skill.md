@@ -470,7 +470,8 @@ dotnet run --project Qwen3AsrOllama.csproj -- merge ./recordings --recursive --o
 
 - **Discovery** scans the target directory (non-recursive) for the eight supported extensions, or accepts a single file directly.
 - **Merge discovery** accepts explicit files or directories, preserves explicit argument order, and sorts directory entries by name. `--recursive` includes nested directories.
-- **Merge output** uses ffmpeg to normalize mixed input formats to 48 kHz stereo, concatenate them in timeline order, and encode using the requested output extension. Existing output files are protected unless `--overwrite` is supplied.
+- **Merge output** uses ffmpeg to normalize mixed input formats to 48 kHz stereo, concatenate them in timeline order, and encode using the requested output extension. Lossy outputs use the lowest detected source audio bitrate, so M4A, MP3, AAC, Opus, WMA, AC3, or EAC3 output does not exceed the source bitrate. Existing output files are protected unless `--overwrite` is supplied.
+- **Merge progress** draws an in-place progress bar with elapsed time, ETA, estimated total time, current output size, and output data rate.
 - **Supported merge inputs** include M4A, MP3, WAV, MP4, OGG, FLAC, AAC, WMA, Opus, AIFF, AC3, EAC3, MKA, and WebM audio.
 - **Supported merge outputs** include M4A, MP3, WAV, MP4, OGG, FLAC, AAC, Opus, WMA, AIFF, AC3, EAC3, MKA, and WebM.
 - **Decoding** shells out to `ffmpeg -v error -i <input> -ar 16000 -ac 1 -f s16le pipe:1` and streams the raw PCM into a `MemoryStream` — no OS-specific codecs, no NuGet.

@@ -77,6 +77,36 @@ public sealed class AudioMergerTests : IDisposable
     }
 
     [Fact]
+    public async Task MergeAsync_M4aOutputDoesNotExceedLowestSourceBitRate()
+    {
+        if (!FfmpegIsAvailable())
+            return;
+
+        string first = Path.Combine(_tempDirectory, "first-128k.m4a");
+        string second = Path.Combine(_tempDirectory, "second-96k.m4a");
+        string output = Path.Combine(_tempDirectory, "combined.m4a");
+        CreateToneM4a(first, 128, 1);
+        CreateToneM4a(second, 96, 1);
+
+        await AudioMerger.MergeAsync(
+            [first, second],
+            output,
+            overwrite: false);
+
+        int firstBitRate = GetAudioBitRate(first);
+        int secondBitRate = GetAudioBitRate(second);
+        int outputBitRate = GetAudioBitRate(output);
+
+        Assert.True(firstBitRate > 0);
+        Assert.True(secondBitRate > 0);
+        Assert.True(outputBitRate > 0);
+        Assert.True(
+            outputBitRate <= Math.Min(firstBitRate, secondBitRate),
+            $"Merged bitrate {outputBitRate} bps exceeded source minimum " +
+            $"{Math.Min(firstBitRate, secondBitRate)} bps.");
+    }
+
+    [Fact]
     public async Task MergeAsync_MergesTwoWavFiles()
     {
         if (!FfmpegIsAvailable())
@@ -88,11 +118,22 @@ public sealed class AudioMergerTests : IDisposable
         CreateSilentWav(first, 100);
         CreateSilentWav(second, 150);
 
+        AudioMerger.MergeProgress? finalProgress = null;
         AudioMerger.MergeResult result =
-            await AudioMerger.MergeAsync([first, second], output, overwrite: false);
+            await AudioMerger.MergeAsync(
+                [first, second],
+                output,
+                overwrite: false,
+                progress =>
+                {
+                    finalProgress = progress;
+                });
 
         Assert.True(result.OutputBytes > 44);
         Assert.True(File.Exists(output));
+        Assert.NotNull(finalProgress);
+        Assert.Equal(1, finalProgress.Fraction);
+        Assert.NotEqual(TimeSpan.Zero, finalProgress.Elapsed);
     }
 
     public void Dispose()
@@ -126,6 +167,74 @@ public sealed class AudioMergerTests : IDisposable
         {
             return false;
         }
+    }
+
+    private static void CreateToneM4a(
+        string path,
+        int bitRateKbps,
+        int durationSeconds)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "ffmpeg",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("lavfi");
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(
+            $"sine=frequency=440:duration={durationSeconds}");
+        psi.ArgumentList.Add("-c:a");
+        psi.ArgumentList.Add("aac");
+        psi.ArgumentList.Add("-b:a");
+        psi.ArgumentList.Add($"{bitRateKbps}k");
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add(path);
+
+        using var process = Process.Start(psi);
+        Assert.NotNull(process);
+        process.WaitForExit();
+        Assert.True(
+            process.ExitCode == 0,
+            $"ffmpeg failed while creating {Path.GetFileName(path)}.");
+    }
+
+    private static int GetAudioBitRate(string path)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "ffprobe",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-select_streams");
+        psi.ArgumentList.Add("a:0");
+        psi.ArgumentList.Add("-show_entries");
+        psi.ArgumentList.Add("stream=bit_rate");
+        psi.ArgumentList.Add("-of");
+        psi.ArgumentList.Add("default=noprint_wrappers=1:nokey=1");
+        psi.ArgumentList.Add(path);
+
+        using var process = Process.Start(psi);
+        Assert.NotNull(process);
+        string output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        Assert.True(process.ExitCode == 0);
+        string firstLine = output
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? string.Empty;
+        return int.TryParse(firstLine, out int bitRate) ? bitRate : 0;
     }
 
     private static void CreateSilentWav(string path, int durationMs)

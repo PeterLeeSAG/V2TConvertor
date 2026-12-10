@@ -19,6 +19,13 @@ public static class AudioMerger
     };
 
     public sealed record MergeResult(TimeSpan Elapsed, long OutputBytes);
+    public sealed record MergeProgress(
+        double Fraction,
+        TimeSpan Elapsed,
+        TimeSpan? EstimatedTotal,
+        TimeSpan? Eta,
+        long OutputBytes,
+        double BytesPerSecond);
 
     public static IEnumerable<string> DiscoverFiles(
         IReadOnlyList<string> inputs,
@@ -77,7 +84,8 @@ public static class AudioMerger
     public static async Task<MergeResult> MergeAsync(
         IReadOnlyList<string> inputFiles,
         string outputPath,
-        bool overwrite)
+        bool overwrite,
+        Action<MergeProgress>? progressCallback = null)
     {
         ArgumentNullException.ThrowIfNull(inputFiles);
         if (inputFiles.Count == 0)
@@ -125,7 +133,15 @@ public static class AudioMerger
         if (!string.IsNullOrWhiteSpace(outputDirectory))
             Directory.CreateDirectory(outputDirectory);
 
-        ProcessStartInfo psi = BuildFfmpegStartInfo(fullInputs, fullOutput, overwrite);
+        double? totalDurationSeconds =
+            await TryGetCombinedDurationAsync(fullInputs);
+        int targetLossyBitRate = await TryGetMinimumAudioBitRateAsync(fullInputs);
+
+        ProcessStartInfo psi = BuildFfmpegStartInfo(
+            fullInputs,
+            fullOutput,
+            overwrite,
+            targetLossyBitRate);
         using var process = new Process { StartInfo = psi };
 
         try
@@ -138,12 +154,52 @@ public static class AudioMerger
                 "ffmpeg is not available. Install ffmpeg and add it to PATH.", ex);
         }
 
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
         Task<string> stderrTask = process.StandardError.ReadToEndAsync();
         var stopwatch = Stopwatch.StartNew();
 
+        progressCallback?.Invoke(new MergeProgress(
+            0,
+            TimeSpan.Zero,
+            null,
+            null,
+            0,
+            0));
+
+        var progressFields = new Dictionary<string, string>(
+            StringComparer.OrdinalIgnoreCase);
+        DateTime lastProgressReport = DateTime.MinValue;
+
+        while (await process.StandardOutput.ReadLineAsync() is { } line)
+        {
+            int separator = line.IndexOf('=');
+            if (separator <= 0)
+                continue;
+
+            string key = line[..separator];
+            string value = line[(separator + 1)..];
+            progressFields[key] = value;
+
+            if (!key.Equals("progress", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool final = value.Equals("end", StringComparison.OrdinalIgnoreCase);
+            if (final ||
+                (DateTime.UtcNow - lastProgressReport).TotalMilliseconds >= 250)
+            {
+                ReportProgress(
+                    progressFields,
+                    stopwatch,
+                    fullOutput,
+                    totalDurationSeconds,
+                    progressCallback,
+                    final);
+                lastProgressReport = DateTime.UtcNow;
+            }
+
+            progressFields.Clear();
+        }
+
         await process.WaitForExitAsync();
-        await Task.WhenAll(stdoutTask, stderrTask);
         stopwatch.Stop();
 
         string stderr = (await stderrTask).Trim();
@@ -156,9 +212,270 @@ public static class AudioMerger
         if (!File.Exists(fullOutput))
             throw new IOException($"ffmpeg did not create the output file: '{fullOutput}'");
 
-        return new MergeResult(
+        long outputBytes = new FileInfo(fullOutput).Length;
+        progressCallback?.Invoke(new MergeProgress(
+            1,
             stopwatch.Elapsed,
-            new FileInfo(fullOutput).Length);
+            stopwatch.Elapsed,
+            TimeSpan.Zero,
+            outputBytes,
+            GetBytesPerSecond(outputBytes, stopwatch.Elapsed)));
+
+        return new MergeResult(stopwatch.Elapsed, outputBytes);
+    }
+
+    private static async Task<double?> TryGetCombinedDurationAsync(
+        IReadOnlyList<string> inputFiles)
+    {
+        double totalSeconds = 0;
+        bool foundDuration = false;
+
+        foreach (string input in inputFiles)
+        {
+            double? duration = await TryGetDurationAsync(input);
+            if (!duration.HasValue)
+                continue;
+
+            totalSeconds += duration.Value;
+            foundDuration = true;
+        }
+
+        return foundDuration ? totalSeconds : null;
+    }
+
+    private static async Task<double?> TryGetDurationAsync(string inputPath)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "ffprobe",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-show_entries");
+        psi.ArgumentList.Add("format=duration");
+        psi.ArgumentList.Add("-of");
+        psi.ArgumentList.Add("default=noprint_wrappers=1:nokey=1");
+        psi.ArgumentList.Add(inputPath);
+
+        using var process = new Process { StartInfo = psi };
+
+        try
+        {
+            process.Start();
+        }
+        catch (Exception ex) when (
+            ex is Win32Exception
+            or InvalidOperationException)
+        {
+            return null;
+        }
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        await Task.WhenAll(stdoutTask, stderrTask);
+
+        if (process.ExitCode != 0)
+            return null;
+
+        string stdout = await stdoutTask;
+        string firstLine = stdout
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? string.Empty;
+
+        return double.TryParse(
+            firstLine,
+            NumberStyles.Float,
+            CultureInfo.InvariantCulture,
+            out double duration)
+            ? duration
+            : null;
+    }
+
+    private static async Task<int> TryGetMinimumAudioBitRateAsync(
+        IReadOnlyList<string> inputFiles)
+    {
+        var bitRates = new List<int>(inputFiles.Count);
+
+        foreach (string input in inputFiles)
+        {
+            int? bitRate = await TryGetAudioBitRateAsync(input);
+            if (bitRate is > 0)
+                bitRates.Add(bitRate.Value);
+        }
+
+        if (bitRates.Count == 0)
+            return 128_000;
+
+        int minimumBitRate = bitRates.Min();
+        return Math.Clamp(minimumBitRate, 32_000, 320_000);
+    }
+
+    private static async Task<int?> TryGetAudioBitRateAsync(string inputPath)
+    {
+        int? streamBitRate = await TryRunFfprobeBitRateAsync(
+            inputPath,
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=bit_rate");
+
+        if (streamBitRate is > 0)
+            return streamBitRate;
+
+        return await TryRunFfprobeBitRateAsync(
+            inputPath,
+            "-show_entries",
+            "format=bit_rate");
+    }
+
+    private static async Task<int?> TryRunFfprobeBitRateAsync(
+        string inputPath,
+        params string[] probeArguments)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "ffprobe",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        foreach (string argument in probeArguments)
+            psi.ArgumentList.Add(argument);
+        psi.ArgumentList.Add("-of");
+        psi.ArgumentList.Add("default=noprint_wrappers=1:nokey=1");
+        psi.ArgumentList.Add(inputPath);
+
+        using var process = new Process { StartInfo = psi };
+
+        try
+        {
+            process.Start();
+        }
+        catch (Exception ex) when (
+            ex is Win32Exception
+            or InvalidOperationException)
+        {
+            return null;
+        }
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        await Task.WhenAll(stdoutTask, stderrTask);
+
+        if (process.ExitCode != 0)
+            return null;
+
+        string stdout = await stdoutTask;
+        string firstLine = stdout
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? string.Empty;
+
+        return int.TryParse(
+            firstLine,
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out int bitRate)
+            ? bitRate
+            : null;
+    }
+
+    private static void ReportProgress(
+        IReadOnlyDictionary<string, string> fields,
+        Stopwatch stopwatch,
+        string outputPath,
+        double? totalDurationSeconds,
+        Action<MergeProgress>? progressCallback,
+        bool final)
+    {
+        if (progressCallback is null)
+            return;
+
+        double fraction = -1;
+        if (final)
+        {
+            fraction = 1;
+        }
+        else if (totalDurationSeconds.HasValue &&
+                 totalDurationSeconds.Value > 0 &&
+                 TryParseOutputTime(fields, out double processedSeconds))
+        {
+            fraction = Math.Clamp(processedSeconds / totalDurationSeconds.Value, 0, 1);
+        }
+
+        long outputBytes = 0;
+        try
+        {
+            if (File.Exists(outputPath))
+                outputBytes = new FileInfo(outputPath).Length;
+        }
+        catch (IOException)
+        {
+            // The file may be briefly locked while ffmpeg opens or updates it.
+        }
+
+        TimeSpan elapsed = stopwatch.Elapsed;
+        double bytesPerSecond = GetBytesPerSecond(outputBytes, elapsed);
+        TimeSpan? eta = null;
+        TimeSpan? estimatedTotal = null;
+
+        if (!final && fraction > 0 && fraction < 1)
+        {
+            estimatedTotal = TimeSpan.FromSeconds(
+                elapsed.TotalSeconds / fraction);
+            double remainingSeconds =
+                Math.Max(0, estimatedTotal.Value.TotalSeconds - elapsed.TotalSeconds);
+            eta = TimeSpan.FromSeconds(remainingSeconds);
+        }
+        else if (final)
+        {
+            estimatedTotal = elapsed;
+            eta = TimeSpan.Zero;
+        }
+
+        progressCallback(new MergeProgress(
+            fraction,
+            elapsed,
+            estimatedTotal,
+            eta,
+            outputBytes,
+            bytesPerSecond));
+    }
+
+    private static bool TryParseOutputTime(
+        IReadOnlyDictionary<string, string> fields,
+        out double processedSeconds)
+    {
+        if (fields.TryGetValue("out_time_us", out string? outTimeUs) &&
+            long.TryParse(
+                outTimeUs,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out long microseconds))
+        {
+            processedSeconds = microseconds / 1_000_000d;
+            return true;
+        }
+
+        processedSeconds = 0;
+        return false;
+    }
+
+    private static double GetBytesPerSecond(long outputBytes, TimeSpan elapsed)
+    {
+        return elapsed.TotalSeconds > 0
+            ? outputBytes / elapsed.TotalSeconds
+            : 0;
     }
 
     private static void AddFile(
@@ -184,7 +501,8 @@ public static class AudioMerger
     private static ProcessStartInfo BuildFfmpegStartInfo(
         IReadOnlyList<string> inputFiles,
         string outputPath,
-        bool overwrite)
+        bool overwrite,
+        int targetLossyBitRate)
     {
         var psi = new ProcessStartInfo
         {
@@ -199,6 +517,8 @@ public static class AudioMerger
         psi.ArgumentList.Add("-nostdin");
         psi.ArgumentList.Add("-v");
         psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-progress");
+        psi.ArgumentList.Add("pipe:1");
         psi.ArgumentList.Add(overwrite ? "-y" : "-n");
 
         foreach (string input in inputFiles)
@@ -217,7 +537,7 @@ public static class AudioMerger
         psi.ArgumentList.Add("-ac");
         psi.ArgumentList.Add("2");
 
-        AddOutputOptions(psi, outputPath);
+        AddOutputOptions(psi, outputPath, targetLossyBitRate);
         psi.ArgumentList.Add(outputPath);
         return psi;
     }
@@ -244,17 +564,22 @@ public static class AudioMerger
         return string.Join(";", filters);
     }
 
-    private static void AddOutputOptions(ProcessStartInfo psi, string outputPath)
+    private static void AddOutputOptions(
+        ProcessStartInfo psi,
+        string outputPath,
+        int targetLossyBitRate)
     {
         string extension = Path.GetExtension(outputPath).ToLowerInvariant();
+        string targetBitRate =
+            $"{Math.Max(32_000, targetLossyBitRate) / 1000}k";
 
         switch (extension)
         {
             case ".mp3":
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("libmp3lame");
-                psi.ArgumentList.Add("-q:a");
-                psi.ArgumentList.Add("2");
+                psi.ArgumentList.Add("-b:a");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".wav":
                 psi.ArgumentList.Add("-c:a");
@@ -265,7 +590,7 @@ public static class AudioMerger
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("aac");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("192k");
+                psi.ArgumentList.Add(targetBitRate);
                 psi.ArgumentList.Add("-movflags");
                 psi.ArgumentList.Add("+faststart");
                 break;
@@ -273,7 +598,7 @@ public static class AudioMerger
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("aac");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("192k");
+                psi.ArgumentList.Add(targetBitRate);
                 psi.ArgumentList.Add("-f");
                 psi.ArgumentList.Add("adts");
                 break;
@@ -284,21 +609,21 @@ public static class AudioMerger
             case ".ogg":
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("libvorbis");
-                psi.ArgumentList.Add("-q:a");
-                psi.ArgumentList.Add("5");
+                psi.ArgumentList.Add("-b:a");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".opus":
             case ".webm":
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("libopus");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("128k");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".wma":
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("wmav2");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("192k");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".aiff":
             case ".aif":
@@ -309,13 +634,13 @@ public static class AudioMerger
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("ac3");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("192k");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".eac3":
                 psi.ArgumentList.Add("-c:a");
                 psi.ArgumentList.Add("eac3");
                 psi.ArgumentList.Add("-b:a");
-                psi.ArgumentList.Add("192k");
+                psi.ArgumentList.Add(targetBitRate);
                 break;
             case ".mka":
                 psi.ArgumentList.Add("-c:a");

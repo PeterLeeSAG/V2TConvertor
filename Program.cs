@@ -19,6 +19,7 @@ internal static class Program
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
     private static int _lastProgressLen;
+    private static int _lastMergeProgressLen;
 
     private static async Task<int> Main(string[] args)
     {
@@ -216,8 +217,10 @@ internal static class Program
             AudioMerger.MergeResult result = await AudioMerger.MergeAsync(
                 files,
                 outputPath,
-                overwrite);
+                overwrite,
+                DrawMergeProgress);
 
+            Console.WriteLine();
             Console.WriteLine(
                 $"Merged successfully in {result.Elapsed:hh\\:mm\\:ss}: " +
                 $"{Path.GetFullPath(outputPath)} ({FormatFileSize(result.OutputBytes)})");
@@ -230,6 +233,7 @@ internal static class Program
             or NotSupportedException
             or Win32Exception)
         {
+            Console.WriteLine();
             Console.Error.WriteLine($"Merge failed: {ex.Message}");
             return 2;
         }
@@ -263,6 +267,136 @@ internal static class Program
         return string.Create(
             CultureInfo.InvariantCulture,
             $"{value:0.##} {units[unit]}");
+    }
+
+    private static void DrawMergeProgress(AudioMerger.MergeProgress progress)
+    {
+        int width = GetTerminalWidth();
+        int barWidth = width switch
+        {
+            >= 120 => 24,
+            >= 90 => 20,
+            >= 70 => 16,
+            >= 55 => 12,
+            _ => 8
+        };
+
+        int filled = progress.Fraction >= 0
+            ? (int)Math.Round(Math.Clamp(progress.Fraction, 0, 1) * barWidth)
+            : 0;
+        string bar = new string('#', filled) +
+                     new string('-', barWidth - filled);
+
+        string pct = progress.Fraction >= 0
+            ? (progress.Fraction * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%"
+            : "--.-%";
+
+        string elapsed = FormatCompactProgressTime(progress.Elapsed);
+        string eta = progress.Eta.HasValue
+            ? FormatCompactProgressTime(progress.Eta.Value)
+            : "--:--";
+        string estimatedTotal = progress.EstimatedTotal.HasValue
+            ? FormatCompactProgressTime(progress.EstimatedTotal.Value)
+            : "--:--";
+
+        string line;
+        if (width >= 110)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta} | " +
+                $"est. {estimatedTotal} | {FormatFileSize(progress.OutputBytes)} | " +
+                $"{FormatTransferRate(progress.BytesPerSecond)}";
+        }
+        else if (width >= 90)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta} | " +
+                $"{FormatFileSize(progress.OutputBytes)}";
+        }
+        else if (width >= 70)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta}";
+        }
+        else if (width >= 55)
+        {
+            line = $"  [{bar}] {pct,5} | elapsed {elapsed}";
+        }
+        else
+        {
+            line = $"  [{bar}] {pct,5}";
+        }
+
+        int fitWidth = Math.Max(1, width - 1);
+        if (line.Length > fitWidth)
+            line = line[..fitWidth];
+
+        int clearCount = Math.Max(0, _lastMergeProgressLen - line.Length);
+        _lastMergeProgressLen = Math.Min(line.Length, fitWidth);
+
+        Console.Write('\r');
+        Console.Write(line);
+        if (clearCount > 0)
+            Console.Write(new string(' ', clearCount));
+        Console.Write('\r');
+    }
+
+    private static int GetTerminalWidth()
+    {
+        try
+        {
+            if (!Console.IsOutputRedirected)
+                return Math.Clamp(Console.WindowWidth, 20, 240);
+        }
+        catch (IOException)
+        {
+            // Use the safe default below for redirected or unavailable consoles.
+        }
+        catch (InvalidOperationException)
+        {
+            // Use the safe default below for redirected or unavailable consoles.
+        }
+
+        return 110;
+    }
+
+    private static string FormatCompactProgressTime(TimeSpan time)
+    {
+        if (time < TimeSpan.Zero)
+            time = TimeSpan.Zero;
+
+        int hours = (int)time.TotalHours;
+        if (hours > 0)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{hours}:{time.Minutes:00}:{time.Seconds:00}");
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{time.Minutes:00}:{time.Seconds:00}");
+    }
+
+    private static string FormatTransferRate(double bytesPerSecond)
+    {
+        if (bytesPerSecond >= 1024d * 1024d)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{bytesPerSecond / (1024d * 1024d):0.##} MB/s");
+        }
+
+        if (bytesPerSecond >= 1024d)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{bytesPerSecond / 1024d:0.##} KB/s");
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{bytesPerSecond:0} B/s");
     }
 
     private static IEnumerable<string> DiscoverFiles(string input)
