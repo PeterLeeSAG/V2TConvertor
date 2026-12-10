@@ -24,15 +24,20 @@ internal static class Program
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(3) };
     private static int _lastProgressLen;
+    private static int _lastMergeProgressLen;
 
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
 
-        if (args.Length == 0 || args.Contains("--help", StringComparer.OrdinalIgnoreCase))
+        if (args.Length == 0 ||
+            (!args[0].Equals("merge", StringComparison.OrdinalIgnoreCase) &&
+             args.Contains("--help", StringComparer.OrdinalIgnoreCase)))
         {
             Console.Error.WriteLine(
                 "Usage: qwen3-asr <file-or-directory> [--model <name>] [--endpoint <url>] [--retries <n>] [--retry-delay <seconds>] [--reset]");
+            Console.Error.WriteLine(
+                "  qwen3-asr merge <file-or-directory> [additional-input...] --output <path> [--overwrite] [--recursive]");
             Console.Error.WriteLine(
                 "  default model    : frozenlab/qwen3-asr:1.7b");
             Console.Error.WriteLine(
@@ -43,6 +48,9 @@ internal static class Program
                 "  default retry delay: 2 seconds");
             return args.Length == 0 ? 1 : 0;
         }
+
+        if (args[0].Equals("merge", StringComparison.OrdinalIgnoreCase))
+            return await RunMergeCommandAsync(args.Skip(1).ToArray());
 
         string input = args[0];
         string model = "frozenlab/qwen3-asr:1.7b";
@@ -148,6 +156,261 @@ internal static class Program
         Console.WriteLine($"Done in {totalSw.Elapsed:hh\\:mm\\:ss}. " +
                           $"{files.Count - failures} ok, {failures} failed.");
         return failures == 0 ? 0 : 2;
+    }
+
+    private static async Task<int> RunMergeCommandAsync(string[] args)
+    {
+        var inputs = new List<string>();
+        string? outputPath = null;
+        bool overwrite = false;
+        bool recursive = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "-h":
+                case "--help":
+                    PrintMergeUsage();
+                    return 0;
+                case "-o":
+                case "--output":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine($"Missing value for {args[i]}.");
+                        PrintMergeUsage();
+                        return 1;
+                    }
+                    outputPath = args[++i];
+                    break;
+                case "--overwrite":
+                    overwrite = true;
+                    break;
+                case "-r":
+                case "--recursive":
+                    recursive = true;
+                    break;
+                default:
+                    if (args[i].StartsWith("-", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine($"Unknown merge option: {args[i]}");
+                        PrintMergeUsage();
+                        return 1;
+                    }
+                    inputs.Add(args[i]);
+                    break;
+            }
+        }
+
+        if (inputs.Count == 0)
+        {
+            Console.Error.WriteLine("Merge requires at least one input file or directory.");
+            PrintMergeUsage();
+            return 1;
+        }
+
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            Console.Error.WriteLine("Merge requires --output <path>.");
+            PrintMergeUsage();
+            return 1;
+        }
+
+        try
+        {
+            List<string> files = AudioMerger.DiscoverFiles(
+                inputs,
+                recursive,
+                outputPath).ToList();
+
+            Console.WriteLine($"Merge inputs: {files.Count}");
+            foreach (string file in files)
+                Console.WriteLine($"  {file}");
+            Console.WriteLine($"Output      : {Path.GetFullPath(outputPath)}");
+
+            AudioMerger.MergeResult result = await AudioMerger.MergeAsync(
+                files,
+                outputPath,
+                overwrite,
+                DrawMergeProgress);
+
+            Console.WriteLine();
+            Console.WriteLine(
+                $"Merged successfully in {result.Elapsed:hh\\:mm\\:ss}: " +
+                $"{Path.GetFullPath(outputPath)} ({FormatFileSize(result.OutputBytes)})");
+            return 0;
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException
+            or IOException
+            or InvalidOperationException
+            or NotSupportedException
+            or Win32Exception)
+        {
+            Console.WriteLine();
+            Console.Error.WriteLine($"Merge failed: {ex.Message}");
+            return 2;
+        }
+    }
+
+    private static void PrintMergeUsage()
+    {
+        Console.Error.WriteLine(
+            "Usage: qwen3-asr merge <file-or-directory> [additional-input...] " +
+            "--output <path> [--overwrite] [--recursive]");
+        Console.Error.WriteLine(
+            "  Inputs are processed in argument order; directory contents are sorted by name.");
+        Console.Error.WriteLine(
+            "  Supported inputs: m4a, mp3, wav, mp4, ogg, flac, aac, wma, opus, aiff, ac3, eac3, mka.");
+        Console.Error.WriteLine(
+            "  Supported outputs: m4a, mp3, wav, mp4, ogg, flac, aac, opus, wma, aiff, ac3, eac3, mka.");
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        int unit = 0;
+
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{value:0.##} {units[unit]}");
+    }
+
+    private static void DrawMergeProgress(AudioMerger.MergeProgress progress)
+    {
+        int width = GetTerminalWidth();
+        int barWidth = width switch
+        {
+            >= 120 => 24,
+            >= 90 => 20,
+            >= 70 => 16,
+            >= 55 => 12,
+            _ => 8
+        };
+
+        int filled = progress.Fraction >= 0
+            ? (int)Math.Round(Math.Clamp(progress.Fraction, 0, 1) * barWidth)
+            : 0;
+        string bar = new string('#', filled) +
+                     new string('-', barWidth - filled);
+
+        string pct = progress.Fraction >= 0
+            ? (progress.Fraction * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%"
+            : "--.-%";
+
+        string elapsed = FormatCompactProgressTime(progress.Elapsed);
+        string eta = progress.Eta.HasValue
+            ? FormatCompactProgressTime(progress.Eta.Value)
+            : "--:--";
+        string estimatedTotal = progress.EstimatedTotal.HasValue
+            ? FormatCompactProgressTime(progress.EstimatedTotal.Value)
+            : "--:--";
+
+        string line;
+        if (width >= 110)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta} | " +
+                $"est. {estimatedTotal} | {FormatFileSize(progress.OutputBytes)} | " +
+                $"{FormatTransferRate(progress.BytesPerSecond)}";
+        }
+        else if (width >= 90)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta} | " +
+                $"{FormatFileSize(progress.OutputBytes)}";
+        }
+        else if (width >= 70)
+        {
+            line =
+                $"  [{bar}] {pct,5} | elapsed {elapsed} | ETA {eta}";
+        }
+        else if (width >= 55)
+        {
+            line = $"  [{bar}] {pct,5} | elapsed {elapsed}";
+        }
+        else
+        {
+            line = $"  [{bar}] {pct,5}";
+        }
+
+        int fitWidth = Math.Max(1, width - 1);
+        if (line.Length > fitWidth)
+            line = line[..fitWidth];
+
+        int clearCount = Math.Max(0, _lastMergeProgressLen - line.Length);
+        _lastMergeProgressLen = Math.Min(line.Length, fitWidth);
+
+        Console.Write('\r');
+        Console.Write(line);
+        if (clearCount > 0)
+            Console.Write(new string(' ', clearCount));
+        Console.Write('\r');
+    }
+
+    private static int GetTerminalWidth()
+    {
+        try
+        {
+            if (!Console.IsOutputRedirected)
+                return Math.Clamp(Console.WindowWidth, 20, 240);
+        }
+        catch (IOException)
+        {
+            // Use the safe default below for redirected or unavailable consoles.
+        }
+        catch (InvalidOperationException)
+        {
+            // Use the safe default below for redirected or unavailable consoles.
+        }
+
+        return 110;
+    }
+
+    private static string FormatCompactProgressTime(TimeSpan time)
+    {
+        if (time < TimeSpan.Zero)
+            time = TimeSpan.Zero;
+
+        int hours = (int)time.TotalHours;
+        if (hours > 0)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{hours}:{time.Minutes:00}:{time.Seconds:00}");
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{time.Minutes:00}:{time.Seconds:00}");
+    }
+
+    private static string FormatTransferRate(double bytesPerSecond)
+    {
+        if (bytesPerSecond >= 1024d * 1024d)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{bytesPerSecond / (1024d * 1024d):0.##} MB/s");
+        }
+
+        if (bytesPerSecond >= 1024d)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"{bytesPerSecond / 1024d:0.##} KB/s");
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{bytesPerSecond:0} B/s");
     }
 
     internal static async Task<bool> ProcessFileAsync(
