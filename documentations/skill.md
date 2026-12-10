@@ -458,11 +458,21 @@ ffmpeg -version
 dotnet run --project Qwen3AsrOllama.csproj -- ./recordings
 # or a single file
 dotnet run --project Qwen3AsrOllama.csproj -- ./lecture.mp4 --model frozenlab/qwen3-asr:0.6b
+
+# Merge one or more audio files; the output format is selected by the extension
+dotnet run --project Qwen3AsrOllama.csproj -- merge ./intro.wav ./segment.mp3 ./final.m4a --output ./combined.mp3 --overwrite
+
+# Merge every supported audio file in a directory
+dotnet run --project Qwen3AsrOllama.csproj -- merge ./recordings --recursive --output ./recordings/combined.wav
 ```
 
 ## Behaviour notes
 
 - **Discovery** scans the target directory (non-recursive) for the eight supported extensions, or accepts a single file directly.
+- **Merge discovery** accepts explicit files or directories, preserves explicit argument order, and sorts directory entries by name. `--recursive` includes nested directories.
+- **Merge output** uses ffmpeg to normalize mixed input formats to 48 kHz stereo, concatenate them in timeline order, and encode using the requested output extension. Existing output files are protected unless `--overwrite` is supplied.
+- **Supported merge inputs** include M4A, MP3, WAV, MP4, OGG, FLAC, AAC, WMA, Opus, AIFF, AC3, EAC3, MKA, and WebM audio.
+- **Supported merge outputs** include M4A, MP3, WAV, MP4, OGG, FLAC, AAC, Opus, WMA, AIFF, AC3, EAC3, MKA, and WebM.
 - **Decoding** shells out to `ffmpeg -v error -i <input> -ar 16000 -ac 1 -f s16le pipe:1` and streams the raw PCM into a `MemoryStream` — no OS-specific codecs, no NuGet.
 - **Chunking** scans backwards in 50 ms RMS windows from the 55 s ceiling down to a 15 s floor, splitting on the quietest window so words aren't cut in half. The final chunk absorbs the tail.
 - **WAV encoding** prepends the standard 44-byte RIFF header and Base64-encodes the slice fully in memory.

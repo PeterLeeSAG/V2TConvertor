@@ -27,13 +27,20 @@ internal static class Program
         if (args.Length == 0)
         {
             Console.Error.WriteLine(
-                "Usage: qwen3-asr <file-or-directory> [--model <name>] [--endpoint <url>] ");
+                "Usage:");
+            Console.Error.WriteLine(
+                "  qwen3-asr <file-or-directory> [--model <name>] [--endpoint <url>] ");
+            Console.Error.WriteLine(
+                "  qwen3-asr merge <file-or-directory> [additional-input...] --output <path> [--overwrite] [--recursive]");
             Console.Error.WriteLine(
                 "  default model    : frozenlab/qwen3-asr:1.7b");
             Console.Error.WriteLine(
                 "  default endpoint : http://localhost:11434");
             return 1;
         }
+
+        if (args[0].Equals("merge", StringComparison.OrdinalIgnoreCase))
+            return await RunMergeCommandAsync(args.Skip(1).ToArray());
 
         string input = args[0];
         string model = "frozenlab/qwen3-asr:1.7b";
@@ -134,6 +141,128 @@ internal static class Program
         Console.WriteLine($"Done in {totalSw.Elapsed:hh\\:mm\\:ss}. " +
                           $"{files.Count - failures} ok, {failures} failed.");
         return failures == 0 ? 0 : 2;
+    }
+
+    private static async Task<int> RunMergeCommandAsync(string[] args)
+    {
+        var inputs = new List<string>();
+        string? outputPath = null;
+        bool overwrite = false;
+        bool recursive = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "-h":
+                case "--help":
+                    PrintMergeUsage();
+                    return 0;
+                case "-o":
+                case "--output":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine($"Missing value for {args[i]}.");
+                        PrintMergeUsage();
+                        return 1;
+                    }
+                    outputPath = args[++i];
+                    break;
+                case "--overwrite":
+                    overwrite = true;
+                    break;
+                case "-r":
+                case "--recursive":
+                    recursive = true;
+                    break;
+                default:
+                    if (args[i].StartsWith("-", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine($"Unknown merge option: {args[i]}");
+                        PrintMergeUsage();
+                        return 1;
+                    }
+                    inputs.Add(args[i]);
+                    break;
+            }
+        }
+
+        if (inputs.Count == 0)
+        {
+            Console.Error.WriteLine("Merge requires at least one input file or directory.");
+            PrintMergeUsage();
+            return 1;
+        }
+
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            Console.Error.WriteLine("Merge requires --output <path>.");
+            PrintMergeUsage();
+            return 1;
+        }
+
+        try
+        {
+            List<string> files = AudioMerger.DiscoverFiles(
+                inputs,
+                recursive,
+                outputPath).ToList();
+
+            Console.WriteLine($"Merge inputs: {files.Count}");
+            foreach (string file in files)
+                Console.WriteLine($"  {file}");
+            Console.WriteLine($"Output      : {Path.GetFullPath(outputPath)}");
+
+            AudioMerger.MergeResult result = await AudioMerger.MergeAsync(
+                files,
+                outputPath,
+                overwrite);
+
+            Console.WriteLine(
+                $"Merged successfully in {result.Elapsed:hh\\:mm\\:ss}: " +
+                $"{Path.GetFullPath(outputPath)} ({FormatFileSize(result.OutputBytes)})");
+            return 0;
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException
+            or IOException
+            or InvalidOperationException
+            or NotSupportedException
+            or Win32Exception)
+        {
+            Console.Error.WriteLine($"Merge failed: {ex.Message}");
+            return 2;
+        }
+    }
+
+    private static void PrintMergeUsage()
+    {
+        Console.Error.WriteLine(
+            "Usage: qwen3-asr merge <file-or-directory> [additional-input...] " +
+            "--output <path> [--overwrite] [--recursive]");
+        Console.Error.WriteLine(
+            "  Inputs are processed in argument order; directory contents are sorted by name.");
+        Console.Error.WriteLine(
+            "  Supported inputs: m4a, mp3, wav, mp4, ogg, flac, aac, wma, opus, aiff, ac3, eac3, mka.");
+        Console.Error.WriteLine(
+            "  Supported outputs: m4a, mp3, wav, mp4, ogg, flac, aac, opus, wma, aiff, ac3, eac3, mka.");
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        int unit = 0;
+
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{value:0.##} {units[unit]}");
     }
 
     private static IEnumerable<string> DiscoverFiles(string input)
