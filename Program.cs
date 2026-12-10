@@ -853,10 +853,17 @@ internal static class Program
             if (chunkPcm.Length == 0)
                 throw new InvalidDataException($"Chunk {chunk.Id} has no PCM data.");
 
-            Console.WriteLine();
-            Console.WriteLine(
-                $"  Processing chunk {chunk.Id} " +
-                $"({FormatHms(TimeSpan.FromMilliseconds(chunk.StartMs))}-{FormatHms(TimeSpan.FromMilliseconds(chunk.EndMs))})");
+            int startPosition = state.Chunks.FindIndex(c => ReferenceEquals(c, chunk));
+            int currentChunk = startPosition >= 0
+                ? startPosition + 1
+                : state.Chunks.Count(c => c.Status == "done") + 1;
+            DrawProgressBar(
+                state.Chunks.Count(c => c.Status == "done"),
+                state.Chunks.Count,
+                sw.Elapsed,
+                chunk.StartMs,
+                currentChunk,
+                chunk.Id);
 
             string wavBase64 = EncodeToWavBase64(chunkPcm);
             string text = await TranscribeChunkWithRetryAsync(
@@ -879,7 +886,16 @@ internal static class Program
             chunk.LastError = null;
             statePath = SaveTaskState(statePath, state, false);
             srtPath = WriteSrt(srtPath, GetDoneSegments(state), state.TaskId);
-            DrawProgressBar(state.Chunks.Count(c => c.Status == "done"), state.Chunks.Count, sw.Elapsed, chunk.EndMs);
+            int endPosition = state.Chunks.FindIndex(c => ReferenceEquals(c, chunk));
+            int completedChunk = endPosition >= 0
+                ? endPosition + 1
+                : state.Chunks.Count(c => c.Status == "done");
+            DrawProgressBar(
+                state.Chunks.Count(c => c.Status == "done"),
+                state.Chunks.Count,
+                sw.Elapsed,
+                chunk.EndMs,
+                completedChunk);
         }
         catch (Exception ex)
         {
@@ -890,8 +906,10 @@ internal static class Program
                 if (splitMs > chunk.StartMs + 5_000 &&
                     splitMs < chunk.EndMs - 5_000)
                 {
-                    Console.WriteLine();
-                    Console.WriteLine($"  Splitting chunk {chunk.Id} at {FormatHms(TimeSpan.FromMilliseconds(splitMs))} after: {ex.Message}");
+                    DrawStatusLine(
+                        $"  Splitting chunk {chunk.Id} at " +
+                        $"{FormatCompactProgressTime(TimeSpan.FromMilliseconds(splitMs))}: " +
+                        $"{ex.Message}");
 
                     var left = new ChunkState
                     {
@@ -972,8 +990,9 @@ internal static class Program
                     Math.Min(retryDelay.TotalMilliseconds * multiplier, 30_000));
                 if (delay > TimeSpan.Zero)
                 {
-                    Console.WriteLine();
-                    Console.WriteLine($"  Retry {attempt + 1}/{maxAttempts} in {delay.TotalSeconds:0.0}s: {ex.Message}");
+                    DrawStatusLine(
+                        $"  Retry {attempt + 1}/{maxAttempts} in " +
+                        $"{delay.TotalSeconds:0.0}s: {ex.Message}");
                     await Task.Delay(delay);
                 }
             }
@@ -1399,11 +1418,26 @@ internal static class Program
         return text.Replace('\r', ' ').Replace('\n', ' ').Trim();
     }
 
-    private static void DrawProgressBar(int done, int total, TimeSpan elapsed, int currentMs)
+    internal static string FormatProgressBarLine(
+        int done,
+        int total,
+        TimeSpan elapsed,
+        int currentMs,
+        int? currentChunk = null,
+        string? activity = null,
+        int width = 110)
     {
         double pct = total == 0 ? 1.0 : Math.Clamp((double)done / total, 0.0, 1.0);
 
-        const int barWidth = 28;
+        int terminalWidth = Math.Clamp(width, 20, 240);
+        int barWidth = terminalWidth switch
+        {
+            >= 120 => 24,
+            >= 90 => 20,
+            >= 70 => 16,
+            >= 55 => 12,
+            _ => 8
+        };
         int filled = (int)Math.Round(pct * barWidth);
         string bar = new string('#', filled) + new string('-', barWidth - filled);
 
@@ -1412,12 +1446,87 @@ internal static class Program
             : TimeSpan.Zero;
 
         string pctStr = (pct * 100).ToString("0.0", CultureInfo.InvariantCulture);
-        string line = $"  [{bar}] {pctStr,5}%  ETA {FormatHms(eta)}  at {FormatHms(TimeSpan.FromMilliseconds(currentMs))}";
+        string chunkText = currentChunk.HasValue
+            ? $"  chunk {currentChunk.Value}/{total}"
+            : string.Empty;
+        string etaText = $"  ETA {FormatCompactProgressTime(eta)}";
+        string atText = $"  at {FormatCompactProgressTime(TimeSpan.FromMilliseconds(currentMs))}";
+        string activityText = !string.IsNullOrWhiteSpace(activity)
+            ? $"  Processing {activity}"
+            : string.Empty;
 
-        if (line.Length > _lastProgressLen) _lastProgressLen = line.Length;
+        string line;
+        if (terminalWidth >= 140)
+        {
+            line = $"  [{bar}] {pctStr,5}%{chunkText}{etaText}{atText}{activityText}";
+        }
+        else if (terminalWidth >= 110)
+        {
+            line = $"  [{bar}] {pctStr,5}%{chunkText}{etaText}{atText}";
+        }
+        else if (terminalWidth >= 90)
+        {
+            line = $"  [{bar}] {pctStr,5}%{chunkText}{etaText}";
+        }
+        else if (terminalWidth >= 70)
+        {
+            line = $"  [{bar}] {pctStr,5}%{chunkText}";
+        }
+        else if (terminalWidth >= 55)
+        {
+            line = $"  [{bar}] {pctStr,5}%";
+        }
+        else
+        {
+            line = $"  [{bar}]";
+        }
+
+        int fitWidth = Math.Max(1, terminalWidth - 1);
+        return line.Length > fitWidth ? line[..fitWidth] : line;
+    }
+
+    private static void DrawProgressBar(
+        int done,
+        int total,
+        TimeSpan elapsed,
+        int currentMs,
+        int? currentChunk = null,
+        string? activity = null)
+    {
+        int width = GetTerminalWidth();
+        string line = FormatProgressBarLine(
+            done,
+            total,
+            elapsed,
+            currentMs,
+            currentChunk,
+            activity,
+            width);
+
+        int clearCount = Math.Max(0, _lastProgressLen - line.Length);
+        _lastProgressLen = line.Length;
 
         Console.Write('\r');
-        Console.Write(line.PadRight(_lastProgressLen));
+        Console.Write(line);
+        if (clearCount > 0)
+            Console.Write(new string(' ', clearCount));
+        Console.Write('\r');
+    }
+
+    private static void DrawStatusLine(string status)
+    {
+        int width = GetTerminalWidth();
+        int fitWidth = Math.Max(1, width - 1);
+        string line = status.Length > fitWidth ? status[..fitWidth] : status;
+
+        int clearCount = Math.Max(0, _lastProgressLen - line.Length);
+        _lastProgressLen = line.Length;
+
+        Console.Write('\r');
+        Console.Write(line);
+        if (clearCount > 0)
+            Console.Write(new string(' ', clearCount));
+        Console.Write('\r');
     }
 
     internal static string WriteSrt(string path, List<Segment> segments) =>

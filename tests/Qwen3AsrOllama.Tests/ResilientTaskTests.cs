@@ -65,6 +65,24 @@ public sealed class ResilientTaskTests
     }
 
     [Fact]
+    public void ProgressBarLineIncludesCurrentAndTotalChunkNumbers()
+    {
+        string line = Program.FormatProgressBarLine(
+            done: 230,
+            total: 239,
+            elapsed: TimeSpan.FromSeconds(61),
+            currentMs: 7_170_000,
+            currentChunk: 230,
+            activity: "c0270",
+            width: 140);
+
+        Assert.Contains("chunk 230/239", line);
+        Assert.DoesNotContain('\r', line);
+        Assert.DoesNotContain('\n', line);
+        Assert.True(line.Length < 140);
+    }
+
+    [Fact]
     public async Task TranscriptionRetriesTransientOllamaFailure()
     {
         var handler = new StubHttpMessageHandler();
